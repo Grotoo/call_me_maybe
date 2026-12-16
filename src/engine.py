@@ -9,14 +9,29 @@ from src.number_decoder import generate_number_text
 from src.string_decoder import generate_string_text
 
 
+THINK_OFF = "<think>\n\n</think>\n\n"
+
+
+def chat_prompt(user_text: str, assistant_start: str = "") -> str:
+    """Wrap text in the chat format the model was trained on.
+
+    The empty think block switches off the model's reasoning mode, so
+    the answer starts right away.
+    """
+    return (
+        "<|im_start|>user\n" + user_text + "<|im_end|>\n"
+        "<|im_start|>assistant\n" + THINK_OFF + assistant_start
+    )
+
+
 def build_prompt(user_prompt: str, functions: list[FunctionDefinition]) -> str:
     """Build the prompt that asks the model to choose a function."""
     lines = [f"- {fn.name}: {fn.description}" for fn in functions]
-    return (
-        "You choose which function best fits a request.\n\n"
+    return chat_prompt(
+        "Choose the function that best fits the request.\n\n"
         "Available functions:\n" + "\n".join(lines) + "\n\n"
-        f"Request: {user_prompt}\n"
-        "Function name:\n"
+        f"Request: {user_prompt}\n\n"
+        "Answer with the function name only."
     )
 
 
@@ -26,22 +41,39 @@ def select_function_name(
     names: list[str],
     prompt: str,
 ) -> str:
-    """Generate a function name, allowing only real names to be built."""
+    """Generate a function name, allowing only real names to be built.
+
+    Only tokens whose text appears inside some function name can ever be
+    valid, so only those are checked. The model is asked only when there
+    is a real choice between several tokens.
+    """
+    candidates = [
+        (token_id, text)
+        for token_id, text in id_to_token.items()
+        if text and any(text in name for name in names)
+    ]
     ids: list[int] = model.encode(prompt)[0].tolist()
     generated = ""
-    while generated not in names:
-        logits = np.array(model.get_logits_from_input_ids(ids))
-        mask = np.full(len(logits), -np.inf)
-        for token_id, text in id_to_token.items():
-            candidate = generated + text
-            if text and any(name.startswith(candidate) for name in names):
-                mask[token_id] = 0.0
-        if not np.isfinite(mask).any():
+    while True:
+        matching = [name for name in names if name.startswith(generated)]
+        if len(matching) == 1:
+            return matching[0]
+        if generated in names:
+            return generated
+        allowed = [
+            token_id
+            for token_id, text in candidates
+            if any(name.startswith(generated + text) for name in names)
+        ]
+        if not allowed:
             raise RuntimeError("No valid token to continue the name")
-        next_id = int(np.argmax(logits + mask))
-        ids.append(next_id)
-        generated += id_to_token[next_id]
-    return generated
+        if len(allowed) == 1:
+            best = allowed[0]
+        else:
+            logits = model.get_logits_from_input_ids(ids)
+            best = max(allowed, key=lambda token_id: logits[token_id])
+        ids.append(best)
+        generated += id_to_token[best]
 
 
 def format_value(value: float | str) -> str:
@@ -57,13 +89,25 @@ def build_args_prompt(
     """Build the prompt for extracting a function's arguments."""
     params = ", ".join(f"{n} ({p.type})" for n, p in fn.parameters.items())
     done = "".join(f"{n} = {format_value(v)}\n" for n, v in values.items())
-    return (
-        "Extract the arguments of a function call from the request.\n\n"
+    return chat_prompt(
+        "Extract the arguments of a function call from the request.\n"
+        "Rules:\n"
+        "- Copy literal values from the request exactly.\n"
+        "- A regex parameter is a regular expression pattern that matches "
+        "the described text, not the text itself. Building blocks: "
+        "\\d digit, \\w word character, \\s whitespace, [abc] any of "
+        "a, b or c, + one or more.\n"
+        "- A replacement parameter is the exact text to insert, for "
+        "example the symbol itself when a symbol is described.\n"
+        "- Example: 'Replace every space in a b c with an underscore' "
+        'gives regex = "\\s" and replacement = "_".\n\n'
         f"Function: {fn.name}\n"
         f"Description: {fn.description}\n"
         f"Parameters: {params}\n"
         f"Request: {user_prompt}\n\n"
-        "Arguments:\n" + done
+        "Write one line per parameter as: name = value. "
+        "Write text values in double quotes.",
+        done,
     )
 
 
