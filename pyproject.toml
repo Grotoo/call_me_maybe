@@ -26,3 +26,9 @@ warn_return_any = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
 check_untyped_defs = true
+exclude = ["llm_sdk/", "\\.venv/"]
+mypy_path = "llm_sdk"
+
+[[tool.mypy.overrides]]
+module = "llm_sdk.*"
+follow_imports = "skip"

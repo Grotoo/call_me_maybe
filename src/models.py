@@ -41,7 +41,7 @@ class FunctionCall(BaseModel):
 
     prompt: str
     name: str
-    parameters: dict[str, float | str | bool]
+    parameters: dict[str, int | float | str | bool]
 
 
 def _read_json_array(path: str) -> list[Any]:

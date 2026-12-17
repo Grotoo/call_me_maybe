@@ -7,6 +7,7 @@ from llm_sdk import Small_LLM_Model
 from src.models import FunctionCall, FunctionDefinition
 from src.number_decoder import generate_number_text
 from src.string_decoder import generate_string_text
+from src.option_decoder import choose_option
 
 
 THINK_OFF = "<think>\n\n</think>\n\n"
@@ -41,44 +42,18 @@ def select_function_name(
     names: list[str],
     prompt: str,
 ) -> str:
-    """Generate a function name, allowing only real names to be built.
-
-    Only tokens whose text appears inside some function name can ever be
-    valid, so only those are checked. The model is asked only when there
-    is a real choice between several tokens.
-    """
-    candidates = [
-        (token_id, text)
-        for token_id, text in id_to_token.items()
-        if text and any(text in name for name in names)
-    ]
+    """Let the model choose one of the real function names."""
     ids: list[int] = model.encode(prompt)[0].tolist()
-    generated = ""
-    while True:
-        matching = [name for name in names if name.startswith(generated)]
-        if len(matching) == 1:
-            return matching[0]
-        if generated in names:
-            return generated
-        allowed = [
-            token_id
-            for token_id, text in candidates
-            if any(name.startswith(generated + text) for name in names)
-        ]
-        if not allowed:
-            raise RuntimeError("No valid token to continue the name")
-        if len(allowed) == 1:
-            best = allowed[0]
-        else:
-            logits = model.get_logits_from_input_ids(ids)
-            best = max(allowed, key=lambda token_id: logits[token_id])
-        ids.append(best)
-        generated += id_to_token[best]
+    return choose_option(model, id_to_token, names, ids)
 
 
-def format_value(value: float | str) -> str:
+def format_value(value: float | str | bool) -> str:
     """Write a value the way it appears in the prompt."""
-    return f'"{value}"' if isinstance(value, str) else str(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return f'"{value}"'
+    return str(value)
 
 
 def build_args_prompt(
@@ -123,15 +98,24 @@ def fill_parameters(
     values: dict[str, float | str | bool] = {}
     for param, spec in fn.parameters.items():
         base = build_args_prompt(user_prompt, fn, values)
-        if spec.type == "number":
+        if spec.type in ("number", "integer"):
+            is_int = spec.type == "integer"
             ids: list[int] = model.encode(base + f"{param} =")[0].tolist()
-            text = generate_number_text(model, id_to_token, numeric_ids, ids)
-            values[param] = float(text)
+            text = generate_number_text(
+                model, id_to_token, numeric_ids, ids, integer=is_int
+            )
+            values[param] = int(text) if is_int else float(text)
         elif spec.type == "string":
             ids = model.encode(base + f'{param} = "')[0].tolist()
             values[param] = generate_string_text(
                 model, id_to_token, string_ids, ids
             )
+        elif spec.type == "boolean":
+            ids = model.encode(base + f"{param} =")[0].tolist()
+            choice = choose_option(
+                model, id_to_token, [" true", " false"], ids
+            )
+            values[param] = choice == " true"
         else:
             raise NotImplementedError(f"Unsupported type: {spec.type}")
     return values
