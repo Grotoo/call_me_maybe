@@ -4,23 +4,41 @@ import numpy as np
 import numpy.typing as npt
 
 from llm_sdk import Small_LLM_Model
+from collections.abc import Sequence
 from src.models import FunctionCall, FunctionDefinition
 from src.number_decoder import generate_number_text
-from src.string_decoder import generate_string_text
 from src.option_decoder import choose_option
+from src.string_decoder import generate_string_candidates
+from src.validators import (
+    is_regex_name,
+    regex_matches_source,
+    restore_prompt_case,
+)
 
 
 THINK_OFF = "<think>\n\n</think>\n\n"
+PY_TYPES = {
+    "number": "float",
+    "integer": "int",
+    "string": "str",
+    "boolean": "bool",
+}
 
 
-def chat_prompt(user_text: str, assistant_start: str = "") -> str:
-    """Wrap text in the chat format the model was trained on.
-
-    The empty think block switches off the model's reasoning mode, so
-    the answer starts right away.
-    """
+def chat_prompt(
+    user_text: str,
+    assistant_start: str = "",
+    examples: Sequence[tuple[str, str]] = (),
+) -> str:
+    """Wrap text in the chat format the model was trained on."""
+    history = "".join(
+        f"<|im_start|>user\n{request}<|im_end|>\n"
+        f"<|im_start|>assistant\n{answer}<|im_end|>\n"
+        for request, answer in examples
+    )
     return (
-        "<|im_start|>user\n" + user_text + "<|im_end|>\n"
+        history
+        + "<|im_start|>user\n" + user_text + "<|im_end|>\n"
         "<|im_start|>assistant\n" + THINK_OFF + assistant_start
     )
 
@@ -47,48 +65,43 @@ def select_function_name(
     return choose_option(model, id_to_token, names, ids)
 
 
-def format_value(value: float | str | bool) -> str:
-    """Write a value the way it appears in the prompt."""
+def format_code_value(value: float | str | bool) -> str:
+    """Write a value as Python source (strings are raw strings)."""
     if isinstance(value, bool):
-        return "true" if value else "false"
+        return "True" if value else "False"
     if isinstance(value, str):
-        return f'"{value}"'
+        return f'r"{value}"'
     return str(value)
 
 
-def build_args_prompt(
+def build_code_prompt(
     user_prompt: str,
     fn: FunctionDefinition,
     values: dict[str, float | str | bool],
 ) -> str:
-    """Build the prompt for extracting a function's arguments."""
-    params = ", ".join(f"{n} ({p.type})" for n, p in fn.parameters.items())
-    done = "".join(f"{n} = {format_value(v)}\n" for n, v in values.items())
-    return chat_prompt(
-        "Extract the arguments of a function call from the request.\n"
-        "Rules:\n"
-        "- Copy literal values from the request exactly.\n"
-        "- A regex parameter is a regular expression pattern that matches "
-        "the described text, not the text itself. Building blocks: "
-        "\\d digit, \\w word character, \\s whitespace, [abc] any of "
-        "a, b or c, + one or more.\n"
-        "- A replacement parameter is the exact text to insert, for "
-        "example the symbol itself when a symbol is described.\n"
-        "- Example: 'Replace every space in a b c with an underscore' "
-        'gives regex = "\\s" and replacement = "_".\n\n'
-        f"Function: {fn.name}\n"
-        f"Description: {fn.description}\n"
-        f"Parameters: {params}\n"
-        f"Request: {user_prompt}\n\n"
-        "Write one line per parameter as: name = value. "
-        "Write text values in double quotes.",
-        done,
+    """Build a Python-call prompt that the model continues."""
+    signature = ", ".join(
+        f"{name}: {PY_TYPES.get(spec.type, 'str')}"
+        for name, spec in fn.parameters.items()
+    )
+    done = "".join(
+        f"{name}={format_code_value(value)}, "
+        for name, value in values.items()
+    )
+    return_type = PY_TYPES.get(fn.returns.type, "str")
+    return (
+        "import re\n\n"
+        f"def {fn.name}({signature}) -> {return_type}:\n"
+        f'    """{fn.description}"""\n\n'
+        f"# Request: {user_prompt}\n"
+        f"result = {fn.name}({done}"
     )
 
 
 def fill_parameters(
     model: Small_LLM_Model,
     id_to_token: dict[int, str],
+    id_to_bytes: dict[int, bytes],
     numeric_ids: list[int],
     string_ids: npt.NDArray[np.int64],
     user_prompt: str,
@@ -97,25 +110,34 @@ def fill_parameters(
     """Generate a value for each parameter of a function."""
     values: dict[str, float | str | bool] = {}
     for param, spec in fn.parameters.items():
-        base = build_args_prompt(user_prompt, fn, values)
+        base = build_code_prompt(user_prompt, fn, values)
         if spec.type in ("number", "integer"):
             is_int = spec.type == "integer"
-            ids: list[int] = model.encode(base + f"{param} =")[0].tolist()
+            ids: list[int] = model.encode(base + f"{param}=")[0].tolist()
             text = generate_number_text(
                 model, id_to_token, numeric_ids, ids, integer=is_int
             )
             values[param] = int(text) if is_int else float(text)
         elif spec.type == "string":
-            ids = model.encode(base + f'{param} = "')[0].tolist()
-            values[param] = generate_string_text(
-                model, id_to_token, string_ids, ids
+            ids = model.encode(base + f'{param}=r"')[0].tolist()
+            candidates = generate_string_candidates(
+                model, id_to_bytes, string_ids, ids
             )
+            earlier = [v for v in values.values() if isinstance(v, str)]
+            if is_regex_name(param) and earlier:
+                valid = [
+                    c for c in candidates
+                    if any(regex_matches_source(c[0], s) for s in earlier)
+                ]
+                candidates = valid or candidates
+            text = max(candidates, key=lambda c: c[1])[0]
+            values[param] = restore_prompt_case(text, user_prompt)
         elif spec.type == "boolean":
-            ids = model.encode(base + f"{param} =")[0].tolist()
+            ids = model.encode(base + f"{param}=")[0].tolist()
             choice = choose_option(
-                model, id_to_token, [" true", " false"], ids
+                model, id_to_token, ["True", "False"], ids
             )
-            values[param] = choice == " true"
+            values[param] = choice == "True"
         else:
             raise NotImplementedError(f"Unsupported type: {spec.type}")
     return values
@@ -124,6 +146,7 @@ def fill_parameters(
 def process_prompt(
     model: Small_LLM_Model,
     id_to_token: dict[int, str],
+    id_to_bytes: dict[int, bytes],
     numeric_ids: list[int],
     string_ids: npt.NDArray[np.int64],
     functions: list[FunctionDefinition],
@@ -136,6 +159,12 @@ def process_prompt(
     )
     fn = next(fn for fn in functions if fn.name == name)
     parameters = fill_parameters(
-        model, id_to_token, numeric_ids, string_ids, user_prompt, fn
+        model,
+        id_to_token,
+        id_to_bytes,
+        numeric_ids,
+        string_ids,
+        user_prompt,
+        fn,
     )
     return FunctionCall(prompt=user_prompt, name=name, parameters=parameters)

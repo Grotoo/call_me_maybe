@@ -15,7 +15,7 @@ from src.models import (
 )
 from src.number_decoder import find_numeric_token_ids
 from src.string_decoder import find_string_token_ids
-from src.vocab import load_id_to_token
+from src.vocab import load_id_to_bytes, load_id_to_token
 
 DEFAULT_FUNCTIONS = "data/input/functions_definition.json"
 DEFAULT_INPUT = "data/input/function_calling_tests.json"
@@ -60,30 +60,42 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     try:
+        write_function_calls(args.output, [])
+    except OutputFileError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    try:
         model = Small_LLM_Model()
         id_to_token = load_id_to_token(model.get_path_to_vocab_file())
+        id_to_bytes = load_id_to_bytes(model.get_path_to_vocab_file())
     except Exception as error:  # the SDK can fail in many ways
         print(f"Error: cannot load the model: {error}", file=sys.stderr)
         return 1
     numeric_ids = find_numeric_token_ids(id_to_token)
-    string_ids = find_string_token_ids(id_to_token)
+    string_ids = find_string_token_ids(id_to_bytes)
 
     calls: list[FunctionCall] = []
     skipped = 0
     for index, item in enumerate(prompts, start=1):
         print(f"[{index}/{len(prompts)}] {item.prompt}")
+        if not item.prompt.strip():
+            skipped += 1
+            print("  skipped: empty prompt", file=sys.stderr)
+            continue
         try:
             calls.append(
                 process_prompt(
                     model,
                     id_to_token,
+                    id_to_bytes,
                     numeric_ids,
                     string_ids,
                     functions,
                     item.prompt,
                 )
             )
-        except (ValueError, RuntimeError, NotImplementedError) as error:
+        except Exception as error:  # one bad prompt must not stop the run
             skipped += 1
             print(f"  skipped: {error}", file=sys.stderr)
 
@@ -104,6 +116,9 @@ def main() -> None:
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)
         code = 130
+    except Exception as error:
+        print(f"Error: {error}", file=sys.stderr)
+        code = 1
     sys.exit(code)
 
 
